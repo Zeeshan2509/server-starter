@@ -1,0 +1,62 @@
+name: Debug Start
+
+on:
+  workflow_dispatch:
+
+jobs:
+  debug:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Python Dependencies
+        run: |
+          pip install --upgrade pip
+          pip install -U patchright requests
+
+      - name: Install Dependencies
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          export NEEDRESTART_MODE=a
+          python -m patchright install --with-deps chromium
+          sudo apt-get update && sudo -E apt-get install -y --no-install-recommends \
+            wireguard wireguard-tools curl net-tools iproute2 resolvconf dnsutils iptables xvfb
+          google-chrome --version || echo "Google Chrome not preinstalled"
+
+      - name: Connect VPN
+        uses: fscarmen/warp-on-actions@v1.1
+
+      - name: Fix DNS
+        run: sudo sed -i 's/nameserver.*/nameserver 8.8.8.8/' /etc/resolv.conf
+
+      - name: Run Diagnostics
+        env:
+          PYTHONUNBUFFERED: "1"
+          GH_PAT: ${{ secrets.GH_PAT }}
+          CENTRAL_REPO: ${{ secrets.CENTRAL_REPO }}
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+          ATERNOS_USER: ${{ secrets.ATERNOS_USER }}
+          ATERNOS_PASS: ${{ secrets.ATERNOS_PASS }}
+          SERVER_IP: ${{ secrets.SERVER_IP }}
+          SERVER_PORT: ${{ secrets.SERVER_PORT }}
+        run: xvfb-run -a --server-args="-screen 0 1280x900x24" python3 debug_start.py
+
+      - name: Upload Artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug-start-artifacts
+          path: artifacts/
+          retention-days: 1
+          if-no-files-found: ignore
