@@ -12,7 +12,7 @@ jobs:
     permissions:
       contents: write
       actions: read
-    
+     
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
@@ -22,21 +22,25 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Get Playwright Version
-        id: pw-version
+      # Patchright is a drop-in Playwright replacement that patches the CDP
+      # leaks Cloudflare uses to detect automated Chromium.
+      - name: Install Python Dependencies
         run: |
           pip install --upgrade pip
-          LATEST_PW=$(curl -s https://pypi.org/pypi/playwright/json | jq -r .info.version)
-          echo "version=$LATEST_PW" >> $GITHUB_OUTPUT
+          pip install -U patchright requests
+
+      - name: Get Patchright Version
+        id: pw-version
+        run: echo "version=$(python -m patchright --version | awk '{print $2}')" >> $GITHUB_OUTPUT
 
       - name: Restore Cache
         id: playwright-cache
         uses: actions/cache@v4
         with:
           path: ~/.cache/ms-playwright
-          key: ${{ runner.os }}-playwright-${{ steps.pw-version.outputs.version }}
+          key: ${{ runner.os }}-patchright-${{ steps.pw-version.outputs.version }}
           restore-keys: |
-            ${{ runner.os }}-playwright-
+            ${{ runner.os }}-patchright-
 
       - name: Install Dependencies
         run: |
@@ -53,16 +57,19 @@ jobs:
           export DEBIAN_FRONTEND=noninteractive
           export NEEDRESTART_MODE=a
 
-          pip install playwright==${{ steps.pw-version.outputs.version }} requests
           if [ "${{ steps.playwright-cache.outputs.cache-hit }}" != 'true' ]; then
-            playwright install --with-deps chromium
+            python -m patchright install --with-deps chromium
           else
-            playwright install-deps chromium
+            python -m patchright install-deps chromium
           fi
 
           # Pre-install networking packages needed by warp-on-actions to prevent apt contention
           sudo apt-get update && sudo -E apt-get install -y --no-install-recommends \
             wireguard wireguard-tools curl net-tools iproute2 resolvconf dnsutils iptables
+
+          # Headed Chrome needs a virtual display on the runner
+          sudo apt-get install -y --no-install-recommends xvfb
+          google-chrome --version || echo "Google Chrome not preinstalled, will use bundled Chromium"
           
       - name: Connect VPN
         uses: fscarmen/warp-on-actions@v1.1
@@ -82,7 +89,7 @@ jobs:
           ATERNOS_PASS: ${{ secrets.ATERNOS_PASS }}
           SERVER_IP: ${{ secrets.SERVER_IP }}
           SERVER_PORT: ${{ secrets.SERVER_PORT }}
-        run: python3 bot.py
+        run: xvfb-run -a --server-args="-screen 0 1280x900x24" python3 bot.py
 
       - name: Upload Artifacts (Screenshots on Failure)
         if: always()

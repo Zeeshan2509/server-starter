@@ -3,9 +3,10 @@ import re
 import sys
 import os
 import base64
+import urllib.parse
 import requests
 from datetime import datetime
-from playwright.sync_api import sync_playwright, TimeoutError
+from patchright.sync_api import sync_playwright, TimeoutError
 
 # --- CONFIGURATION (PULLED FROM GITHUB SECRETS) ---
 GITHUB_TOKEN = os.environ.get('GH_PAT')
@@ -16,7 +17,7 @@ WEBHOOK_URL = os.environ.get('DISCORD_WEBHOOK')
 USERNAME_SELECTOR = "input.username, input[autocomplete='username'], input[placeholder='Username'], input[name='user']"
 PASSWORD_SELECTOR = "input.password, input[autocomplete='current-password'], input[type='password'], input[name='password']"
 LOGIN_BUTTON_SELECTOR = ".login-button, button[type='submit'], #login"
-SERVER_SELECTOR = ".servercard, .server-body"
+SERVER_SELECTOR = ".servercard, .server-body, a[href*='/servers/']"
 START_BUTTON_SELECTOR = "button#start, #start, .server-start"
 STOP_BUTTON_SELECTOR = "button#stop, #stop"
 CONFIRM_BUTTON_SELECTOR = "button#confirm, #confirm, .btn-confirm"
@@ -38,6 +39,169 @@ HEADERS = {
 
 def log(msg):
     print(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+CF_CHALLENGE_WAIT_SECONDS = 75
+CF_FRAME_MARKERS = ("challenges.cloudflare.com", "/cdn-cgi/challenge-platform")
+
+
+def save_debug_artifacts(page, tag):
+    """Saves a screenshot and the page HTML so failures are diagnosable."""
+    try:
+        os.makedirs("artifacts", exist_ok=True)
+        page.screenshot(path=f"artifacts/{tag}.png", full_page=True, timeout=15000)
+    except Exception as e:
+        log(f"Could not save screenshot ({tag}): {e}")
+    try:
+        os.makedirs("artifacts", exist_ok=True)
+        with open(f"artifacts/{tag}.html", "w", encoding="utf-8") as f:
+            f.write(page.content())
+        log(f"Saved debug dump: artifacts/{tag}.png / artifacts/{tag}.html")
+    except Exception as e:
+        log(f"Could not save HTML dump ({tag}): {e}")
+
+
+def page_title(page):
+    try:
+        return (page.title() or "").strip()
+    except Exception:
+        return ""
+
+
+def is_cloudflare_challenge(page):
+    """Detects a Cloudflare interstitial (managed challenge / Turnstile)."""
+    title = page_title(page).lower()
+    if "just a moment" in title or "attention required" in title or "security verification" in title:
+        return True
+
+    try:
+        if page.locator("#challenge-form, #challenge-stage, #cf-wrapper, #challenge-running").count() > 0:
+            return True
+    except Exception:
+        pass
+
+    try:
+        for frame in page.frames:
+            url = frame.url or ""
+            if any(marker in url for marker in CF_FRAME_MARKERS):
+                return True
+    except Exception:
+        pass
+
+    return False
+
+
+def _click_turnstile_widget(page):
+    """
+    Clicks the Turnstile checkbox. Synthetic JS clicks are ignored by
+    Turnstile (untrusted events), so this uses real mouse input on the widget
+    iframe and locator clicks inside the challenge frame.
+    """
+    clicked = False
+
+    boxes = []
+    for selector in (
+        "iframe[src*='challenges.cloudflare.com']",
+        "iframe[id^='cf-chl-widget']",
+        "iframe[title*='Cloudflare']",
+    ):
+        try:
+            loc = page.locator(selector)
+            for i in range(min(loc.count(), 3)):
+                box = loc.nth(i).bounding_box()
+                if box and box["width"] > 20 and box["height"] > 20:
+                    boxes.append(box)
+        except Exception:
+            continue
+
+    for box in boxes:
+        try:
+            x = box["x"] + min(30.0, box["width"] / 2)
+            y = box["y"] + box["height"] / 2
+            page.mouse.move(x - 60, y - 25, steps=12)
+            page.wait_for_timeout(120)
+            page.mouse.move(x, y, steps=10)
+            page.wait_for_timeout(120)
+            page.mouse.click(x, y, delay=90)
+            clicked = True
+        except Exception:
+            continue
+
+    try:
+        frames = page.frames
+    except Exception:
+        frames = []
+
+    for frame in frames:
+        url = frame.url or ""
+        if not any(marker in url for marker in CF_FRAME_MARKERS):
+            continue
+        for selector in ("input[type='checkbox']", "[role='checkbox']", "input", "label", "body"):
+            try:
+                loc = frame.locator(selector)
+                if loc.count() == 0:
+                    continue
+                target = loc.first
+                if target.is_visible():
+                    target.click(timeout=2000)
+                    clicked = True
+                    break
+            except Exception:
+                continue
+
+    try:
+        label = page.get_by_text(re.compile("verify you are human|verifying", re.I)).first
+        if label.count() > 0 and label.is_visible():
+            box = label.bounding_box()
+            if box:
+                page.mouse.click(box["x"] - 22, box["y"] + box["height"] / 2, delay=90)
+                clicked = True
+    except Exception:
+        pass
+
+    return clicked
+
+
+def solve_cloudflare_challenge(page, max_wait=CF_CHALLENGE_WAIT_SECONDS, label="page"):
+    """Waits out (and tries to complete) a Cloudflare challenge."""
+    if not is_cloudflare_challenge(page):
+        return False
+
+    log(f"Cloudflare challenge detected on {label} ({page.url})")
+
+    deadline = time.time() + max_wait
+    round_no = 0
+    while time.time() < deadline:
+        if not is_cloudflare_challenge(page):
+            log("Cloudflare challenge passed")
+            return True
+
+        round_no += 1
+        if _click_turnstile_widget(page):
+            log(f"Clicked Turnstile widget (round {round_no})")
+
+        for _ in range(7):
+            try:
+                page.wait_for_timeout(1000)
+                if not is_cloudflare_challenge(page):
+                    log("Cloudflare challenge passed")
+                    return True
+            except Exception:
+                break
+
+    if is_cloudflare_challenge(page):
+        log(f"Cloudflare challenge on {label} did not clear within {max_wait}s")
+        return False
+
+    log("Cloudflare challenge passed")
+    return True
+
+
+def goto_with_cloudflare(page, url, wait_until="domcontentloaded", timeout=45000, label=None):
+    """Navigates and automatically handles a Cloudflare challenge if present."""
+    response = page.goto(url, wait_until=wait_until, timeout=timeout)
+    solve_cloudflare_challenge(page, label=label or url)
+    return response
 
 
 def handle_adblock_and_vignettes(page):
@@ -207,7 +371,7 @@ def save_logs_action(page):
     log("Navigating to Logs to archive prior session...")
     fresh_log_url = f"{LOG_URL}?t={int(time.time())}"
     try:
-        page.goto(fresh_log_url, wait_until="domcontentloaded", timeout=15000)
+        goto_with_cloudflare(page, fresh_log_url, timeout=30000, label="log page")
         handle_adblock_and_vignettes(page)
         page.wait_for_timeout(2000)
         page.wait_for_selector(LOG_CONTENT_SELECTOR, timeout=10000)
@@ -220,7 +384,7 @@ def save_logs_action(page):
         return False
     finally:
         try:
-            page.goto("https://aternos.org/server/", wait_until="domcontentloaded", timeout=20000)
+            goto_with_cloudflare(page, "https://aternos.org/server/", timeout=30000, label="server dashboard")
             handle_adblock_and_vignettes(page)
         except Exception:
             pass
@@ -269,6 +433,10 @@ def wait_for_online(page, start_already_clicked=False, log_pending=False):
 
     while time.time() - overall_start_time < MAX_WAIT_SECONDS:
         handle_adblock_and_vignettes(page)
+        if is_cloudflare_challenge(page):
+            solve_cloudflare_challenge(page, label="server dashboard")
+            last_printed_state = ""
+            continue
         if not notif_handled:
             if handle_notifications(page):
                 notif_handled = True
@@ -301,6 +469,7 @@ def wait_for_online(page, start_already_clicked=False, log_pending=False):
                 log(f"Stuck Offline for {int(elapsed)}s after clicking start. Refreshing...")
                 page.reload(wait_until="domcontentloaded", timeout=20000)
                 handle_adblock_and_vignettes(page)
+                solve_cloudflare_challenge(page, label="server dashboard reload")
                 page.wait_for_timeout(3000)
                 notif_handled = False
                 start_clicked = False
@@ -348,24 +517,35 @@ def wait_for_online(page, start_already_clicked=False, log_pending=False):
     return False
 
 
+def is_on_server_dashboard(url):
+    """
+    True for both the current dashboard pattern (/servers/<id>/) and the
+    legacy alias (/server/). /servers/ and /servers (the server list) are not
+    dashboards.
+    """
+    if re.search(r"/servers/[^/?#]+", url):
+        return True
+    return "/server" in url and "/servers" not in url
+
+
 def login_and_select_server(page):
     log("Navigating to Aternos...")
-    page.goto("https://aternos.org/go/", wait_until="domcontentloaded", timeout=45000)
+    goto_with_cloudflare(page, "https://aternos.org/go/", timeout=60000, label="Aternos login page")
     handle_adblock_and_vignettes(page)
 
-    # 1. Already on server page?
-    if "/server" in page.url and "/servers" not in page.url:
+    # 1. Already on server dashboard?
+    if is_on_server_dashboard(page.url):
         log("Already on server dashboard.")
         return True
 
     # 2. Check if we need to log in
-    if "/servers" not in page.url and "/server" not in page.url:
+    if not is_on_server_dashboard(page.url) and "/servers" not in page.url:
         if not USERNAME or not PASSWORD:
             raise ValueError("Missing ATERNOS_USER or ATERNOS_PASS environment variables.")
         
         log("Filling login credentials...")
         user_input = page.locator(USERNAME_SELECTOR).first
-        user_input.wait_for(state="visible", timeout=20000)
+        user_input.wait_for(state="visible", timeout=25000)
         user_input.fill(USERNAME)
         
         pass_input = page.locator(PASSWORD_SELECTOR).first
@@ -373,61 +553,147 @@ def login_and_select_server(page):
         pass_input.fill(PASSWORD)
         
         login_btn = page.locator(LOGIN_BUTTON_SELECTOR).first
-        login_btn.wait_for(state="visible", timeout=10000)
-        login_btn.click()
+        # Aternos' frontend can re-render this button, so the visibility wait
+        # can flake. Submitting with Enter is enough; the click is best-effort.
+        try:
+            login_btn.wait_for(state="visible", timeout=8000)
+            login_btn.click(timeout=5000)
+        except Exception as e:
+            log(f"Login button click skipped: {e}")
+        try:
+            pass_input.press("Enter")
+        except Exception:
+            pass
         handle_adblock_and_vignettes(page)
         page.wait_for_timeout(3000)
+        solve_cloudflare_challenge(page, label="after login")
 
-    # 3. Select Server
-    if "/server" not in page.url or "/servers" in page.url:
+        # The login POST occasionally lands slowly; /servers/ is the reliable
+        # post-login landing page either way.
+        if not is_on_server_dashboard(page.url) and "/servers" not in page.url:
+            goto_with_cloudflare(page, "https://aternos.org/servers/", timeout=45000, label="servers list")
+            page.wait_for_timeout(2000)
+            handle_adblock_and_vignettes(page)
+
+    # 3. Select the server from /servers/
+    if not is_on_server_dashboard(page.url):
         log("Selecting server card...")
         handle_adblock_and_vignettes(page)
+
+        # Clicking the card can be swallowed by an ad overlay; the card is a
+        # plain link, so resolve its href and navigate to the dashboard URL.
+        server_href = None
         try:
-            card = page.locator(SERVER_SELECTOR).first
-            card.wait_for(state="visible", timeout=15000)
-            card.click(force=True)
+            server_href = page.evaluate("""() => {
+                const cards = Array.from(document.querySelectorAll("a[href*='/servers/']"));
+                const card = cards.find(a => /\\/servers\\/[^/?#]+/.test(a.getAttribute('href') || ''));
+                return card ? card.getAttribute('href') : null;
+            }""")
         except Exception as e:
-            log(f"Server card click note: {e}. Trying direct navigation to /server/...")
-            page.goto("https://aternos.org/server/", wait_until="domcontentloaded", timeout=30000)
+            log(f"Could not read server card link: {e}")
+
+        if server_href:
+            target_url = urllib.parse.urljoin("https://aternos.org", server_href)
+            log(f"Opening dashboard: {target_url}")
+            goto_with_cloudflare(page, target_url, timeout=60000, label="server dashboard")
+
+        # Fallback: click the card (or the server name) if navigation failed.
+        if not is_on_server_dashboard(page.url):
+            try:
+                card = page.get_by_role("link", name=re.compile("2-Dost", re.I)).or_(
+                    page.locator(SERVER_SELECTOR)
+                ).first
+                card.wait_for(state="visible", timeout=15000)
+                card.click(force=True)
+            except Exception as e:
+                log(f"Server card click note: {e}. Trying direct navigation to /server/...")
+                goto_with_cloudflare(page, "https://aternos.org/server/", timeout=45000, label="server dashboard")
+
+        # Wait up to 20s for the dashboard to settle (it can redirect
+        # /servers/<id>/ -> /server/).
+        start_t = time.time()
+        while time.time() - start_t < 20:
+            handle_adblock_and_vignettes(page)
+            solve_cloudflare_challenge(page, max_wait=10, label="server dashboard")
+            if is_on_server_dashboard(page.url):
+                break
+            page.wait_for_timeout(1000)
+
+    if not is_on_server_dashboard(page.url):
+        save_debug_artifacts(page, "dashboard_navigation_failed")
+        raise Exception(f"Failed to arrive on server dashboard. Current URL: {page.url}")
 
     handle_adblock_and_vignettes(page)
+    solve_cloudflare_challenge(page, label="server dashboard")
     page.wait_for_selector(STATUS_LABEL_SELECTOR, state="attached", timeout=25000)
     log(f"Successfully arrived on server dashboard: {page.url}")
     return True
 
 
+def launch_browser(p):
+    """
+    Launches a real, headed Chrome (via Xvfb in CI). A headed branded Chrome
+    has a coherent fingerprint, which is what keeps Cloudflare from serving the
+    'Verify you are human' challenge. Falls back to bundled Chromium if Chrome
+    is not installed on the runner.
+    """
+    common_args = ["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"]
+    candidates = (
+        {"channel": "chrome", "headless": False, "args": common_args},
+        {"headless": False, "args": common_args},
+        {"headless": True, "args": common_args},
+    )
+
+    last_error = None
+    for kwargs in candidates:
+        try:
+            browser = p.chromium.launch(**kwargs)
+            variant = kwargs.get("channel", "bundled-chromium")
+            log(f"Browser launched: {variant} (headless={kwargs['headless']})")
+            return browser
+        except Exception as e:
+            last_error = e
+            variant = kwargs.get("channel", "bundled-chromium")
+            log(f"Browser launch failed for {variant} (headless={kwargs['headless']}): {e}")
+
+    raise last_error
+
+
+def new_context(browser):
+    # No custom user-agent / viewport: they contradict the real browser
+    # version and are a strong Cloudflare bot signal.
+    return browser.new_context(
+        no_viewport=True,
+        locale="en-US",
+        ignore_https_errors=True,
+    )
+
+
 def main():
     log("Bot Started.")
     with sync_playwright() as p:
-        browser = p.chromium.launch(
-            headless=True,
-            args=[
-                '--no-sandbox',
-                '--disable-setuid-sandbox',
-                '--disable-dev-shm-usage',
-                '--disable-blink-features=AutomationControlled'
-            ]
-        )
-        context = browser.new_context(
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-            viewport={"width": 1280, "height": 800}
-        )
+        browser = launch_browser(p)
 
         fail_count = 0
+        context = None
+        page = None
         while fail_count < 3:
+            # A fresh context clears cf_clearance/cookies from a failed attempt.
+            if context is not None:
+                try:
+                    context.close()
+                except Exception:
+                    pass
+            context = new_context(browser)
             page = context.new_page()
             page.set_default_timeout(30000)
-            page.set_default_navigation_timeout(45000)
+            page.set_default_navigation_timeout(60000)
             try:
                 login_and_select_server(page)
                 break
             except Exception as e:
                 fail_count += 1
-                try:
-                    os.makedirs("./artifacts", exist_ok=True)
-                    page.screenshot(path=f"./artifacts/login_fail_attempt_{fail_count}.png")
-                except Exception:
-                    pass
+                save_debug_artifacts(page, f"login_fail_attempt_{fail_count}")
                 log(f"Stuck at login/select. Attempt {fail_count}/3. Error: {e}")
                 page.close()
                 if fail_count >= 3:
