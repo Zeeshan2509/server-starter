@@ -1,4 +1,4 @@
-"""Temporary diagnostics: what happens when we click Start on the dashboard?"""
+"""Temporary diagnostics: inspect and click the 'watch ad to start' gate."""
 import json
 import os
 import sys
@@ -8,10 +8,6 @@ import bot
 from patchright.sync_api import sync_playwright
 
 os.makedirs("artifacts", exist_ok=True)
-
-console = []
-dialogs = []
-responses = []
 
 
 def dump(page, name):
@@ -24,35 +20,24 @@ def dump(page, name):
     print(f"saved artifacts/{name}.png/.html", flush=True)
 
 
-def describe(page, label):
-    info = page.evaluate("""() => {
-        const b = document.querySelector('#start');
-        let cover = null, box = null;
-        if (b) {
-            const r = b.getBoundingClientRect();
-            box = {x: r.x, y: r.y, w: r.width, h: r.height};
-            const el = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
-            if (el) cover = {tag: el.tagName, id: el.id, cls: el.className, text: (el.innerText || '').slice(0, 80)};
-        }
-        const visible = [];
-        document.querySelectorAll('.modal, .alert, .noty, .toast, [class*=modal], [class*=toast], [class*=notification]').forEach(e => {
-            if (e.offsetParent !== null && (e.innerText || '').trim()) {
-                visible.push({cls: e.className, text: (e.innerText || '').replace(/\\s+/g, ' ').slice(0, 200)});
+DEEP_INFO = """() => {
+    const out = {buttons: [], textNodes: []};
+    function walk(root) {
+        root.querySelectorAll('*').forEach(el => {
+            const txt = (el.innerText || '').replace(/\\s+/g, ' ').trim();
+            if (el.tagName === 'BUTTON' || /watch this short advertisement/i.test(txt)) {
+                out.buttons.push({
+                    tag: el.tagName, id: el.id, cls: String(el.className).slice(0, 120),
+                    text: txt.slice(0, 180), disabled: el.disabled === true,
+                    html: el.outerHTML.slice(0, 500), vis: !!el.offsetParent
+                });
             }
+            if (el.shadowRoot) walk(el.shadowRoot);
         });
-        return {
-            url: location.href,
-            title: document.title,
-            status: (document.querySelector('.statuslabel-label') || {}).innerText || null,
-            startBox: box,
-            startDisabled: b ? b.disabled : null,
-            topElementAtStart: cover,
-            visibleNotices: visible.slice(0, 10),
-            body: (document.body.innerText || '').replace(/\\s+/g, ' ').slice(0, 900)
-        };
-    }""")
-    print(f"=== {label} ===", flush=True)
-    print(json.dumps(info, indent=1)[:4000], flush=True)
+    }
+    walk(document);
+    return out;
+}"""
 
 
 with sync_playwright() as p:
@@ -62,59 +47,66 @@ with sync_playwright() as p:
     page.set_default_timeout(30000)
     page.set_default_navigation_timeout(60000)
 
-    page.on("console", lambda m: console.append(f"{m.type}: {m.text}") if len(console) < 60 else None)
-    page.on("dialog", lambda d: (dialogs.append({"type": d.type, "message": d.message}), d.dismiss()) and None)
-    page.on("response", lambda r: responses.append({"status": r.status, "method": r.request.method, "url": r.url[:180]})
-            if ("ajax" in r.url or "/panel/" in r.url) and len(responses) < 60 else None)
-
     bot.login_and_select_server(page)
     print("ON DASHBOARD:", page.url, "|", bot.page_title(page), flush=True)
     if os.environ.get("VISIT_LOG") == "1":
-        print("--- visiting logs first (as wait_for_online does) ---", flush=True)
         print("logs result:", bot.save_logs_action(page), flush=True)
-        print("BACK ON DASHBOARD:", page.url, "|", bot.page_title(page), flush=True)
-    describe(page, "before click")
-    dump(page, "before_click")
 
-    start = page.locator(bot.START_BUTTON_SELECTOR).first
-    print("start count:", page.locator(bot.START_BUTTON_SELECTOR).count(),
-          "visible:", start.is_visible(), "enabled:", start.is_enabled(), flush=True)
-
-    print("--- playwright click ---", flush=True)
+    print("--- clicking #start to trigger any gate ---", flush=True)
     try:
-        start.click(force=True)
-        print("click returned", flush=True)
+        page.locator(bot.START_BUTTON_SELECTOR).first.click(force=True)
     except Exception as e:
-        print("click error:", type(e).__name__, e, flush=True)
+        print("click error:", e, flush=True)
+    page.wait_for_timeout(5000)
+    print("STATUS AFTER CLICK:", bot.get_server_status(page), flush=True)
 
-    for i in range(8):
-        page.wait_for_timeout(1000)
-        st = bot.get_server_status(page)
-        print(f"t+{i+1}s status={st!r}", flush=True)
-        if "offline" not in st:
-            break
+    info = page.evaluate(DEEP_INFO)
+    print("DEEP BUTTONS:", json.dumps(info, indent=1)[:6000], flush=True)
+    dump(page, "gate")
 
-    describe(page, "after playwright click")
-    dump(page, "after_click")
-
-    if "offline" in bot.get_server_status(page):
-        print("--- DOM click fallback ---", flush=True)
+    # Playwright role locators pierce open shadow roots.
+    start_buttons = page.get_by_role("button", name="Start", exact=True)
+    print("visible Start buttons:", start_buttons.count(), flush=True)
+    for i in range(start_buttons.count()):
+        b = start_buttons.nth(i)
         try:
-            page.evaluate("() => { const b = document.querySelector('#start'); if (b) b.click(); }")
+            print(i, "visible:", b.is_visible(), "text:", repr(b.inner_text()[:80]),
+                  "html:", b.evaluate("e => e.outerHTML.slice(0,300)"), flush=True)
         except Exception as e:
-            print("dom click error:", e, flush=True)
-        for i in range(8):
+            print(i, "error:", e, flush=True)
+
+    chosen = None
+    for i in range(start_buttons.count()):
+        b = start_buttons.nth(i)
+        try:
+            if b.is_visible() and b.evaluate("e => e.id") != "start":
+                chosen = b
+                break
+        except Exception:
+            pass
+    if chosen is None and start_buttons.count() > 0:
+        chosen = start_buttons.last
+
+    if chosen is not None and "offline" in bot.get_server_status(page):
+        print("--- clicking gate Start button ---", flush=True)
+        try:
+            chosen.click(force=True, timeout=10000)
+            print("gate click returned", flush=True)
+        except Exception as e:
+            print("gate click error:", type(e).__name__, e, flush=True)
+
+        for i in range(30):
             page.wait_for_timeout(1000)
             st = bot.get_server_status(page)
-            print(f"t+{i+1}s status={st!r}", flush=True)
+            if i % 3 == 0 or "offline" not in st:
+                print(f"t+{i+1}s status={st!r}", flush=True)
             if "offline" not in st:
                 break
-        describe(page, "after DOM click")
-        dump(page, "after_dom_click")
+    else:
+        print("no gate button to click or already started", flush=True)
 
-    print("DIALOGS:", json.dumps(dialogs), flush=True)
-    print("CONSOLE:", json.dumps(console[-30:]), flush=True)
-    print("PANEL RESPONSES:", json.dumps(responses[-30:]), flush=True)
+    print("FINAL STATUS:", bot.get_server_status(page), flush=True)
+    dump(page, "final")
     browser.close()
 
-print("DEBUG START DONE", flush=True)
+print("DEBUG ADWALL DONE", flush=True)
