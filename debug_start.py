@@ -69,6 +69,10 @@ with sync_playwright() as p:
 
     bot.login_and_select_server(page)
     print("ON DASHBOARD:", page.url, "|", bot.page_title(page), flush=True)
+    if os.environ.get("VISIT_LOG") == "1":
+        print("--- visiting logs first (as wait_for_online does) ---", flush=True)
+        print("logs result:", bot.save_logs_action(page), flush=True)
+        print("BACK ON DASHBOARD:", page.url, "|", bot.page_title(page), flush=True)
     describe(page, "before click")
     dump(page, "before_click")
 

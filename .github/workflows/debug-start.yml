@@ -50,6 +50,7 @@ jobs:
           ATERNOS_PASS: ${{ secrets.ATERNOS_PASS }}
           SERVER_IP: ${{ secrets.SERVER_IP }}
           SERVER_PORT: ${{ secrets.SERVER_PORT }}
+          VISIT_LOG: "1"
         run: xvfb-run -a --server-args="-screen 0 1280x900x24" python3 debug_start.py
 
       - name: Upload Artifacts
