@@ -1,13 +1,13 @@
-"""Temporary diagnostics: inspect and click the 'watch ad to start' gate."""
+"""Temporary diagnostics: click the watch-ad gate's own Start button."""
 import json
 import os
 import sys
-import time
 
 import bot
 from patchright.sync_api import sync_playwright
 
 os.makedirs("artifacts", exist_ok=True)
+start_responses = []
 
 
 def dump(page, name):
@@ -20,26 +20,6 @@ def dump(page, name):
     print(f"saved artifacts/{name}.png/.html", flush=True)
 
 
-DEEP_INFO = """() => {
-    const out = {buttons: [], textNodes: []};
-    function walk(root) {
-        root.querySelectorAll('*').forEach(el => {
-            const txt = (el.innerText || '').replace(/\\s+/g, ' ').trim();
-            if (el.tagName === 'BUTTON' || /watch this short advertisement/i.test(txt)) {
-                out.buttons.push({
-                    tag: el.tagName, id: el.id, cls: String(el.className).slice(0, 120),
-                    text: txt.slice(0, 180), disabled: el.disabled === true,
-                    html: el.outerHTML.slice(0, 500), vis: !!el.offsetParent
-                });
-            }
-            if (el.shadowRoot) walk(el.shadowRoot);
-        });
-    }
-    walk(document);
-    return out;
-}"""
-
-
 with sync_playwright() as p:
     browser = bot.launch_browser(p)
     context = bot.new_context(browser)
@@ -47,66 +27,67 @@ with sync_playwright() as p:
     page.set_default_timeout(30000)
     page.set_default_navigation_timeout(60000)
 
+    page.on("response", lambda r: start_responses.append({"status": r.status, "url": r.url[:220]})
+            if "/ajax/server/start" in r.url else None)
+
     bot.login_and_select_server(page)
-    print("ON DASHBOARD:", page.url, "|", bot.page_title(page), flush=True)
-    if os.environ.get("VISIT_LOG") == "1":
-        print("logs result:", bot.save_logs_action(page), flush=True)
+    print("ON DASHBOARD:", bot.get_server_status(page), flush=True)
+    print("logs result:", bot.save_logs_action(page), flush=True)
 
-    print("--- clicking #start to trigger any gate ---", flush=True)
-    try:
-        page.locator(bot.START_BUTTON_SELECTOR).first.click(force=True)
-    except Exception as e:
-        print("click error:", e, flush=True)
-    page.wait_for_timeout(5000)
-    print("STATUS AFTER CLICK:", bot.get_server_status(page), flush=True)
+    page.locator(bot.START_BUTTON_SELECTOR).first.click(force=True)
+    page.wait_for_timeout(4000)
+    print("STATUS AFTER #start:", bot.get_server_status(page), flush=True)
 
-    info = page.evaluate(DEEP_INFO)
-    print("DEEP BUTTONS:", json.dumps(info, indent=1)[:6000], flush=True)
-    dump(page, "gate")
-
-    # Playwright role locators pierce open shadow roots.
-    start_buttons = page.get_by_role("button", name="Start", exact=True)
-    print("visible Start buttons:", start_buttons.count(), flush=True)
-    for i in range(start_buttons.count()):
-        b = start_buttons.nth(i)
+    buttons = page.get_by_role("button", name="Start", exact=True)
+    print("Start buttons:", buttons.count(), flush=True)
+    for i in range(buttons.count()):
+        b = buttons.nth(i)
         try:
-            print(i, "visible:", b.is_visible(), "text:", repr(b.inner_text()[:80]),
-                  "html:", b.evaluate("e => e.outerHTML.slice(0,300)"), flush=True)
+            info = b.evaluate("""e => {
+                const chain = [];
+                let n = e;
+                while (n) { chain.push({tag: n.tagName, id: n.id, cls: String(n.className).slice(0,80)}); n = n.parentNode || (n.getRootNode() || {}).host; }
+                const root = e.getRootNode();
+                const host = root && root.host ? root.host : null;
+                let nearby = '';
+                if (host && host.parentElement) nearby = (host.parentElement.innerText || '').replace(/\\s+/g,' ').slice(0, 300);
+                return {chain: chain.slice(0, 8), visible: !!e.offsetParent, nearby: nearby, html: e.outerHTML.slice(0, 200)};
+            }""")
+            print(i, json.dumps(info), flush=True)
         except Exception as e:
-            print(i, "error:", e, flush=True)
+            print(i, "info error:", e, flush=True)
 
-    chosen = None
-    for i in range(start_buttons.count()):
-        b = start_buttons.nth(i)
+    gate = None
+    for i in range(buttons.count()):
+        b = buttons.nth(i)
         try:
             if b.is_visible() and b.evaluate("e => e.id") != "start":
-                chosen = b
+                gate = b
                 break
         except Exception:
             pass
-    if chosen is None and start_buttons.count() > 0:
-        chosen = start_buttons.last
 
-    if chosen is not None and "offline" in bot.get_server_status(page):
-        print("--- clicking gate Start button ---", flush=True)
+    if gate:
+        print("--- normal click on gate Start ---", flush=True)
         try:
-            chosen.click(force=True, timeout=10000)
+            gate.click(timeout=10000)
             print("gate click returned", flush=True)
         except Exception as e:
-            print("gate click error:", type(e).__name__, e, flush=True)
+            print("gate click error:", type(e).__name__, str(e)[:400], flush=True)
 
-        for i in range(30):
+        for i in range(60):
             page.wait_for_timeout(1000)
             st = bot.get_server_status(page)
-            if i % 3 == 0 or "offline" not in st:
-                print(f"t+{i+1}s status={st!r}", flush=True)
+            if i % 5 == 0 or "offline" not in st:
+                print(f"t+{i+1}s status={st!r} start_reqs={len(start_responses)}", flush=True)
             if "offline" not in st:
                 break
     else:
-        print("no gate button to click or already started", flush=True)
+        print("no gate button found", flush=True)
 
     print("FINAL STATUS:", bot.get_server_status(page), flush=True)
-    dump(page, "final")
+    print("START RESPONSES:", json.dumps(start_responses[-10:]), flush=True)
+    dump(page, "gate_final")
     browser.close()
 
-print("DEBUG ADWALL DONE", flush=True)
+print("DEBUG GATE DONE", flush=True)
