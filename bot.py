@@ -411,6 +411,86 @@ def handle_notifications(page):
     return False
 
 
+def try_click_start_gate(page):
+    """
+    Aternos sometimes gates start behind a rewarded-ad dialog
+    ("Please watch this short advertisement to start your free server.").
+    On the runner the ad may not load, so clicking the gate's Start button is
+    best-effort; the real fallback is trigger_start_request() below.
+    """
+    try:
+        gate = page.get_by_text(re.compile("watch this short advertisement|start your free server", re.I))
+        if gate.count() == 0 or not gate.first.is_visible():
+            return False
+    except Exception:
+        return False
+
+    try:
+        buttons = page.get_by_role("button", name="Start", exact=True)
+        for i in range(buttons.count()):
+            btn = buttons.nth(i)
+            if not btn.is_visible():
+                continue
+            # Skip the real dashboard start button (#start).
+            try:
+                if btn.evaluate("el => el.id === 'start'"):
+                    continue
+            except Exception:
+                pass
+            btn.click(timeout=5000)
+            log("✓ Clicked ad-gate Start button.")
+            page.wait_for_timeout(2000)
+            return True
+    except Exception as e:
+        log(f"Ad-gate click note: {e}")
+    return False
+
+
+def trigger_start_request(page):
+    """
+    Calls Aternos' start endpoint directly using the page's own cookies/token.
+    This bypasses the frontend rewarded-ad gate, which cannot complete on a
+    headless CI runner when ad resources fail to load.
+    """
+    try:
+        result = page.evaluate("""async () => {
+            const token = window.AJAX_TOKEN;
+            const cookie = document.cookie || '';
+            const secMatch = cookie.match(/(?:^|;\\s*)(?:[^=]*_SEC_([^=]+))=([^;]+)/);
+            const sec = secMatch ? (secMatch[1] + ':' + secMatch[2]) : null;
+
+            let server = null;
+            const m = location.pathname.match(/\\/servers\\/([^/?#]+)/);
+            if (m) server = m[1];
+
+            if (!token || !sec) {
+                return {ok: false, reason: 'missing token/sec', hasToken: !!token, hasSec: !!sec, server};
+            }
+
+            const params = new URLSearchParams();
+            params.set('access-credits', 'false');
+            params.set('TOKEN', token);
+            params.set('SEC', sec);
+            if (server) params.set('SERVER', server);
+
+            const resp = await fetch('/ajax/server/start?' + params.toString(), {
+                method: 'GET',
+                credentials: 'include',
+                headers: {'X-Requested-With': 'XMLHttpRequest'}
+            });
+            const text = await resp.text();
+            let json = null;
+            try { json = JSON.parse(text); } catch (e) {}
+            return {ok: resp.ok, status: resp.status, json, body: text.slice(0, 300), server};
+        }""")
+    except Exception as e:
+        log(f"Direct start request failed: {e}")
+        return False
+
+    log(f"Direct start request: {result}")
+    return bool(result and result.get("ok"))
+
+
 def get_server_status(page):
     try:
         return page.locator(STATUS_LABEL_SELECTOR).first.inner_text().strip().lower()
@@ -460,6 +540,16 @@ def wait_for_online(page, start_already_clicked=False, log_pending=False):
                 start_clicked = True
                 start_time = time.time()
                 time.sleep(5)
+
+                # Aternos may gate the start behind a rewarded-ad dialog. The ad
+                # often can't load on the runner (WARP blocks ad domains), so
+                # fall back to calling the start endpoint directly.
+                if "offline" in get_server_status(page):
+                    try_click_start_gate(page)
+                    page.wait_for_timeout(3000)
+                if "offline" in get_server_status(page):
+                    trigger_start_request(page)
+                    page.wait_for_timeout(3000)
                 continue
 
         # If stuck in offline after clicking start for > 35s, refresh
