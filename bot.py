@@ -460,8 +460,15 @@ def trigger_start_request(page):
             const sec = secMatch ? (secMatch[1] + ':' + secMatch[2]) : null;
 
             let server = null;
-            const m = location.pathname.match(/\\/servers\\/([^/?#]+)/);
-            if (m) server = m[1];
+            if (typeof window.SERVER_ID === 'string' && window.SERVER_ID) server = window.SERVER_ID;
+            if (!server) {
+                const el = document.querySelector('[data-server-id]');
+                if (el) server = el.getAttribute('data-server-id');
+            }
+            if (!server) {
+                const m = location.pathname.match(/\\/servers\\/([^/?#]+)/);
+                if (m) server = m[1];
+            }
 
             if (!token || !sec) {
                 return {ok: false, reason: 'missing token/sec', hasToken: !!token, hasSec: !!sec, server};
