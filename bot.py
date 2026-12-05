@@ -453,43 +453,76 @@ def trigger_start_request(page):
     headless CI runner when ad resources fail to load.
     """
     try:
-        result = page.evaluate("""async () => {
-            const token = window.AJAX_TOKEN;
-            const cookie = document.cookie || '';
-            const secMatch = cookie.match(/(?:^|;\\s*)(?:[^=]*_SEC_([^=]+))=([^;]+)/);
-            const sec = secMatch ? (secMatch[1] + ':' + secMatch[2]) : null;
-
-            let server = null;
-            if (typeof window.SERVER_ID === 'string' && window.SERVER_ID) server = window.SERVER_ID;
-            if (!server) {
-                const el = document.querySelector('[data-server-id]');
-                if (el) server = el.getAttribute('data-server-id');
-            }
-            if (!server) {
-                const m = location.pathname.match(/\\/servers\\/([^/?#]+)/);
-                if (m) server = m[1];
-            }
-
-            if (!token || !sec) {
-                return {ok: false, reason: 'missing token/sec', hasToken: !!token, hasSec: !!sec, server};
-            }
-
-            const params = new URLSearchParams();
-            params.set('access-credits', 'false');
-            params.set('TOKEN', token);
-            params.set('SEC', sec);
-            if (server) params.set('SERVER', server);
-
-            const resp = await fetch('/ajax/server/start?' + params.toString(), {
-                method: 'GET',
-                credentials: 'include',
-                headers: {'X-Requested-With': 'XMLHttpRequest'}
-            });
-            const text = await resp.text();
-            let json = null;
-            try { json = JSON.parse(text); } catch (e) {}
-            return {ok: resp.ok, status: resp.status, json, body: text.slice(0, 300), server};
+        token = page.evaluate("""() => {
+            try { if (window.AJAX_TOKEN) return String(window.AJAX_TOKEN); } catch (e) {}
+            return null;
         }""")
+    except Exception:
+        token = None
+
+    try:
+        server = page.evaluate("""() => {
+            if (typeof window.SERVER_ID === 'string' && window.SERVER_ID) return window.SERVER_ID;
+            const el = document.querySelector('[data-server-id]');
+            if (el) { const v = el.getAttribute('data-server-id'); if (v) return v; }
+            const m = location.pathname.match(/\\/servers\\/([^/?#]+)/);
+            return m ? m[1] : null;
+        }""")
+    except Exception:
+        server = None
+
+    sec = None
+    cookie_names = []
+    try:
+        for cookie in page.context.cookies():
+            name = cookie.get("name") or ""
+            value = cookie.get("value") or ""
+            cookie_names.append(name)
+            if sec is None and "_SEC_" in name and value:
+                key = name.split("_SEC_", 1)[1]
+                if key:
+                    sec = f"{key}:{value}"
+    except Exception as e:
+        log(f"Could not read cookies for SEC: {e}")
+
+    if not sec:
+        try:
+            cookie_str = page.evaluate("() => document.cookie || ''")
+            for part in (cookie_str or "").split(";"):
+                part = part.strip()
+                if "_SEC_" in part and "=" in part:
+                    name, value = part.split("=", 1)
+                    key = name.split("_SEC_", 1)[1]
+                    if key and value:
+                        sec = f"{key}:{value}"
+                        break
+        except Exception:
+            pass
+
+    if not token or not sec:
+        log(f"Direct start request skipped: missing token/sec (hasToken={bool(token)}, hasSec={bool(sec)}, server={server}, cookies={cookie_names[:12]})")
+        return False
+
+    try:
+        result = page.evaluate(
+            """async ({token, sec, server}) => {
+                const params = new URLSearchParams();
+                params.set('access-credits', 'false');
+                params.set('TOKEN', token);
+                params.set('SEC', sec);
+                if (server) params.set('SERVER', server);
+                const resp = await fetch('/ajax/server/start?' + params.toString(), {
+                    method: 'GET',
+                    credentials: 'include',
+                    headers: {'X-Requested-With': 'XMLHttpRequest'}
+                });
+                const text = await resp.text();
+                let json = null;
+                try { json = JSON.parse(text); } catch (e) {}
+                return {ok: resp.ok, status: resp.status, json, body: text.slice(0, 300), server};
+            }""",
+            {"token": token, "sec": sec, "server": server},
+        )
     except Exception as e:
         log(f"Direct start request failed: {e}")
         return False
